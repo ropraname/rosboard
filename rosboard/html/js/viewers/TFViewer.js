@@ -10,6 +10,7 @@ class TFViewer extends Viewer {
     this.allFrameIds = new Set();
     this.allChildFrameIds = new Set();
     this.visibleChildFrames = new Set();
+    this._autoVisibleFrameIds = new Set();
     this.showLabels = true;
     this.selectedFrameId = null;
     this.axisScale = 0.3;
@@ -130,6 +131,7 @@ class TFViewer extends Viewer {
     let that = this;
     this.frameIdSelect.on("change", function() {
       that.selectedFrameId = $(this).val() || null;
+      that._updateChildFramesList();
       that._clearFrameObjects();
       that._updateDisplay();
     });
@@ -471,8 +473,12 @@ class TFViewer extends Viewer {
     return wasNew;
   }
 
+  _getKnownFrameIds() {
+    return new Set([...this.allFrameIds, ...this.allChildFrameIds]);
+  }
+
   _updateFrameIdOptions() {
-    let frameIds = Array.from(this.allFrameIds).sort();
+    let frameIds = Array.from(this._getKnownFrameIds()).sort();
     let currentValue = this.frameIdSelect.val();
     this.frameIdSelect.empty();
 
@@ -494,12 +500,16 @@ class TFViewer extends Viewer {
   }
 
   _updateChildFramesList() {
-    let childFrames = Array.from(this.allChildFrameIds).sort();
+    let childFrames = Array.from(this._getKnownFrameIds())
+      .filter((fid) => fid !== this.selectedFrameId)
+      .sort();
     this.childFramesList.empty();
     if (childFrames.length === 0) return;
-    if (this.visibleChildFrames.size === 0) {
-      childFrames.forEach((cfid) => this.visibleChildFrames.add(cfid));
-    }
+    childFrames.forEach((cfid) => {
+      if (this._autoVisibleFrameIds.has(cfid)) return;
+      this.visibleChildFrames.add(cfid);
+      this._autoVisibleFrameIds.add(cfid);
+    });
     let that = this;
     childFrames.forEach((cfid) => {
       let row = $('<label></label>').css({
@@ -528,23 +538,38 @@ class TFViewer extends Viewer {
       visited.add(frameId);
       for (let key in this.allTransforms) {
         let tf = this.allTransforms[key];
-        if (tf?.header?.frame_id !== frameId) continue;
+        let parentId = tf?.header?.frame_id;
         let childId = tf?.child_frame_id;
-        if (!childId) continue;
+        if (!parentId || !childId) continue;
         let tr = tf?.transform?.translation;
         let rot = tf?.transform?.rotation;
         if (!tr || !rot) continue;
-        let localPos = new THREE.Vector3(tr.x || 0, tr.y || 0, tr.z || 0);
-        let localQuat = new THREE.Quaternion(
+        let edgePos = new THREE.Vector3(tr.x || 0, tr.y || 0, tr.z || 0);
+        let edgeQuat = new THREE.Quaternion(
           rot.x || 0, rot.y || 0, rot.z || 0, rot.w == null ? 1 : rot.w
         ).normalize();
+        let nextFrameId = null;
+        let localPos = null;
+        let localQuat = null;
+        if (parentId === frameId) {
+          nextFrameId = childId;
+          localPos = edgePos;
+          localQuat = edgeQuat;
+        } else if (childId === frameId) {
+          let inverseQuat = edgeQuat.clone().conjugate().normalize();
+          nextFrameId = parentId;
+          localPos = edgePos.clone().applyQuaternion(inverseQuat).negate();
+          localQuat = inverseQuat;
+        } else {
+          continue;
+        }
         let childPos = localPos.clone().applyQuaternion(parentQuat).add(parentPos);
         let childQuat = parentQuat.clone().multiply(localQuat);
-        tree[childId] = {
+        tree[nextFrameId] = {
           transform: tf, position: childPos, quaternion: childQuat,
           parentFrameId: frameId, parentPosition: parentPos.clone(),
         };
-        buildTree(childId, childPos, childQuat);
+        buildTree(nextFrameId, childPos, childQuat);
       }
     };
     buildTree(rootFrameId, new THREE.Vector3(), new THREE.Quaternion());
@@ -704,15 +729,11 @@ class TFViewer extends Viewer {
     if (!Array.isArray(transforms) || transforms.length === 0) return;
 
     let hasNewFrames = false;
-    let prevCount = this.allChildFrameIds.size;
     for (let i = 0; i < transforms.length; i++) {
       if (this._storeTransform(transforms[i])) hasNewFrames = true;
     }
     if (hasNewFrames) {
       this._updateFrameIdOptions();
-      if (this.allChildFrameIds.size > prevCount) {
-        this.allChildFrameIds.forEach((cfid) => this.visibleChildFrames.add(cfid));
-      }
       this._updateChildFramesList();
     }
     this._updateDisplay();
